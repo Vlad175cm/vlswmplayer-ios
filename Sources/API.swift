@@ -120,8 +120,9 @@ private struct SearchResponse: Decodable {
 final class SoundCloudAPI {
     static let shared = SoundCloudAPI()
 
-    private let fallbackClientID = "OGA0P5R5U4CpyooNe9OUcnjIMxao2hB2"
+    private let fallbackClientID = "EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3"
     private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 15_8 like Mac OS X)"
+    private let desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 
     private var clientID: String {
         if let saved = UserDefaults.standard.string(forKey: "client_id"), saved.count == 32 {
@@ -135,6 +136,16 @@ final class SoundCloudAPI {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         config.httpAdditionalHeaders = ["User-Agent": userAgent]
+        return URLSession(configuration: config)
+    }()
+
+    /// Desktop session for the public site: the mobile user agent gets
+    /// redirected to m.soundcloud.com, which has no JS bundle with client_id.
+    private lazy var webSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.httpAdditionalHeaders = ["User-Agent": desktopUserAgent]
         return URLSession(configuration: config)
     }()
 
@@ -284,10 +295,23 @@ final class SoundCloudAPI {
     }
 
     func track(id: Int) async throws -> Track {
+        do {
+            return try await track(id: id, clientID: clientID)
+        } catch {
+            if Task.isCancelled { throw error }
+            Log.write("track \(id) failed: \(error.localizedDescription)")
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await track(id: id, clientID: fresh)
+        }
+    }
+
+    private func track(id: Int, clientID: String) async throws -> Track {
         var comps = URLComponents(string: "https://api-v2.soundcloud.com/tracks/\(id)")!
         comps.queryItems = [URLQueryItem(name: "client_id", value: clientID)]
         let data = try await request(comps.url!)
-        struct Single: Decodable { let id: Int? }
         let decoded = try JSONDecoder().decode(APITrack.self, from: data)
         guard let track = map(decoded) else { throw APIError.unavailable }
         return track
@@ -303,8 +327,22 @@ final class SoundCloudAPI {
     }
 
     func streamURL(for track: Track) async throws -> URL {
-        Log.write("resolve \(track.id) media=\(track.media.count)")
         guard !track.media.isEmpty else { throw APIError.unavailable }
+        do {
+            return try await streamURL(for: track, clientID: clientID)
+        } catch {
+            if Task.isCancelled { throw error }
+            Log.write("stream \(track.id) failed: \(error.localizedDescription)")
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await streamURL(for: track, clientID: fresh)
+        }
+    }
+
+    private func streamURL(for track: Track, clientID: String) async throws -> URL {
+        Log.write("resolve \(track.id) media=\(track.media.count)")
         var lastError: Error = APIError.unavailable
         for transcoding in ordered(track.media) {
             do {
@@ -327,13 +365,21 @@ final class SoundCloudAPI {
     }
 
     func refreshClientID() async throws -> String {
-        let html = try await request(URL(string: "https://soundcloud.com/")!)
-        let text = String(decoding: html, as: UTF8.self)
+        guard let home = URL(string: "https://soundcloud.com/") else {
+            throw APIError.noClientID
+        }
+        let (data, response) = try await webSession.data(from: home)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            throw APIError.http(http.statusCode)
+        }
+        let text = String(decoding: data, as: UTF8.self)
         let assets = matches(in: text, pattern: #"https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9\-_]+\.js"#)
-        for asset in assets.prefix(12) {
+        // The client id lives in the big application bundle, which is usually
+        // the last script on the page. Try the newest/last assets first.
+        for asset in assets.reversed().prefix(12) {
             guard let url = URL(string: asset),
-                  let data = try? await request(url) else { continue }
-            let js = String(decoding: data, as: UTF8.self)
+                  let (jsData, _) = try? await webSession.data(from: url) else { continue }
+            let js = String(decoding: jsData, as: UTF8.self)
             let patterns = [
                 #"client_id:\s*"([a-zA-Z0-9]{32})""#,
                 #"client_id=([a-zA-Z0-9]{32})"#

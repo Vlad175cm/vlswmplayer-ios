@@ -101,7 +101,7 @@ final class Model: ObservableObject {
         likes = Self.loadLikes()
         setupRemoteCommands()
         setupSessionObservers()
-        Log.write("app start build=1.4.0 likes=\(likes.count)")
+        Log.write("app start build=1.4.1 likes=\(likes.count)")
     }
 
     var visible: [Track] {
