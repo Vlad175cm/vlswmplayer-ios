@@ -150,4 +150,30 @@ final class ZenTests: XCTestCase {
         XCTAssertEqual(zen.current?.id, 2)
         XCTAssertGreaterThanOrEqual(zen.queue.count, 5)
     }
+
+    func testHistoryFiltersTracksAndArtists() {
+        var zen = ZenState()
+        zen.loadHistory(played: [1], artists: ["artist"])
+        _ = zen.begin(likes: [track(99, artist: "seed", genre: "Trap")])
+        zen.enqueue([
+            track(1, artist: "a", genre: "Trap"),
+            track(2, artist: "artist", genre: "Trap"),
+            track(3, artist: "c", genre: "Trap")
+        ], target: .hipHop)
+        XCTAssertEqual(zen.queue.map(\.id), [3])
+    }
+
+    func testHistorySurvivesBeginAndCanBeForgotten() {
+        var zen = ZenState()
+        zen.loadHistory(played: [1, 2, 3], artists: ["a"])
+        zen.recordStarted(track(4, artist: "d", genre: "Trap"))
+        XCTAssertEqual(zen.history, [1, 2, 3, 4])
+
+        _ = zen.begin(likes: [track(99, artist: "seed", genre: "Trap")])
+        zen.enqueue([track(4, artist: "d", genre: "Trap")], target: .hipHop)
+        XCTAssertTrue(zen.queue.isEmpty)
+
+        XCTAssertEqual(zen.forgetOldestHistory(3), 3)
+        XCTAssertEqual(zen.history, [4])
+    }
 }

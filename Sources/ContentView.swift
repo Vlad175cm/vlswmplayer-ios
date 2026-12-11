@@ -77,6 +77,7 @@ struct ContentView: View {
                 Button("IMPORT LIKES") { showLikesImporter = true }
                 Divider()
                 Button("CLEAR CACHE") { model.clearCache() }
+                Button("CLEAR ZEN HISTORY") { model.clearZenHistory() }
             } label: {
                 VStack(spacing: 3) {
                     ForEach(0..<3) { _ in

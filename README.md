@@ -18,8 +18,9 @@ No third-party libraries: SwiftUI and AVPlayer.
 - **ZEN** — my personal SoundCloud wave, built from the tracks I like. I group
   them into broad genres, pull similar tracks through SoundCloud's related
   endpoint and genre search, never repeat a track, and keep the same artist out
-  of the last ten tracks. It is my attempt at a Yandex Music "My Wave" for
-  SoundCloud.
+  of the last ten tracks. I remember the last 1000 tracks I started in ZEN and
+  the last artists, so a full restart does not bring them back. It is my
+  attempt at a Yandex Music "My Wave" for SoundCloud.
 - **Search** SoundCloud through the public `api-v2` endpoint, no login.
 - **Plays HLS directly** with `AVPlayer`, no download before playback.
 - **Caches what you play.** The first play streams and downloads in the
@@ -29,7 +30,7 @@ No third-party libraries: SwiftUI and AVPlayer.
   JSON file, the same format the Linux version uses.
 - **Full screen player**: tap the artwork for cover, title, artist, length,
   seek bar and the like / previous / play / next buttons.
-- **CLEAR CACHE** in the hamburger menu.
+- **CLEAR CACHE** and **CLEAR ZEN HISTORY** in the hamburger menu.
 - Skips DRM-protected tracks instead of hanging.
 
 I removed the local-file uploader: the app is SoundCloud-only now.
@@ -73,7 +74,7 @@ The app stops working after 7 days and has to be re-signed.
 - `VOL` — app volume.
 - `+` / `*` — like or unlike the current track; in ZEN, likes boost its genre.
 - Tabs: `ZEN` / `SEARCH` / `LIKES`, the `*` marks liked tracks.
-- Hamburger menu: export likes, import likes, clear cache.
+- Hamburger menu: export likes, import likes, clear cache, clear ZEN history.
 - Swipe down or `X` closes the full screen player.
 
 ## Files on the device
@@ -82,6 +83,7 @@ The app stops working after 7 days and has to be re-signed.
 | --- | --- |
 | `Documents/tracks/` | cached audio, one file per track |
 | `Documents/likes.json` | liked tracks |
+| `Documents/zen_history.json` | last 1000 started ZEN tracks and artists |
 | `Documents/vlswmplayer.log` | debug log: search, resolve, playback, cache |
 
 The log is the first thing to check if something does not play. Find it with:

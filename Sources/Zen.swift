@@ -53,6 +53,7 @@ struct ZenState {
     static let queueTarget = 20
     static let queueLow = 5
     static let artistWindow = 10
+    static let historyLimit = 1000
 
     private(set) var queue: [Track] = []
     private(set) var index = 0
@@ -61,6 +62,8 @@ struct ZenState {
     private(set) var serial = 0
     private(set) var error: String?
     private(set) var weights: [Genre: Int] = [:]
+    private(set) var history: [Int] = []
+    private(set) var historyArtists: [String] = []
 
     private var baseWeights: [Genre: Int] = [:]
     private var pool: [Genre] = []
@@ -68,6 +71,7 @@ struct ZenState {
     private var seen: Set<Int> = []
     private var excluded: Set<Int> = []
     private var liked: Set<Int> = []
+    private var historySet: Set<Int> = []
 
     var current: Track? {
         guard queue.indices.contains(index) else { return nil }
@@ -76,6 +80,62 @@ struct ZenState {
 
     var needsRefill: Bool {
         max(0, queue.count - index - 1) < Self.queueLow
+    }
+
+    mutating func loadHistory(played: [Int], artists: [String]) {
+        history = []
+        historySet = []
+        for id in played {
+            if historySet.insert(id).inserted {
+                history.append(id)
+            }
+        }
+        if history.count > Self.historyLimit {
+            history.removeFirst(history.count - Self.historyLimit)
+            historySet = Set(history)
+        }
+        historyArtists = []
+        for artist in artists {
+            let key = artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, !historyArtists.contains(key) else { continue }
+            historyArtists.append(key)
+        }
+        if historyArtists.count > Self.artistWindow {
+            historyArtists.removeFirst(historyArtists.count - Self.artistWindow)
+        }
+    }
+
+    mutating func recordStarted(_ track: Track) {
+        if historySet.insert(track.id).inserted {
+            history.append(track.id)
+            if history.count > Self.historyLimit {
+                let drop = history.count - Self.historyLimit
+                history.removeFirst(drop)
+                historySet = Set(history)
+            }
+        }
+        let artist = artistOf(track)
+        guard !artist.isEmpty else { return }
+        historyArtists.removeAll { $0 == artist }
+        historyArtists.append(artist)
+        if historyArtists.count > Self.artistWindow {
+            historyArtists.removeFirst(historyArtists.count - Self.artistWindow)
+        }
+    }
+
+    mutating func clearHistory() {
+        history = []
+        historySet = []
+        historyArtists = []
+    }
+
+    @discardableResult
+    mutating func forgetOldestHistory(_ count: Int = 100) -> Int {
+        let removed = min(count, history.count)
+        guard removed > 0 else { return 0 }
+        history.removeFirst(removed)
+        historySet = Set(history)
+        return removed
     }
 
     mutating func begin(likes: [Track]) -> Bool {
@@ -167,9 +227,10 @@ struct ZenState {
               track.duration >= 30,
               !seen.contains(track.id),
               !excluded.contains(track.id),
-              !liked.contains(track.id) else { return false }
+              !liked.contains(track.id),
+              !historySet.contains(track.id) else { return false }
         let artist = artistOf(track)
-        return !recent.contains(artist)
+        return !recent.contains(artist) && !historyArtists.contains(artist)
     }
 
     private func artistOf(_ track: Track) -> String {
@@ -239,6 +300,28 @@ struct ZenState {
             queue = other.queue
             seen = other.seen
             recent = other.recent
+
+            let currentHistory = history
+            history = other.history
+            historySet = other.historySet
+            for id in currentHistory {
+                if historySet.insert(id).inserted {
+                    history.append(id)
+                }
+            }
+            if history.count > Self.historyLimit {
+                history.removeFirst(history.count - Self.historyLimit)
+                historySet = Set(history)
+            }
+
+            let currentArtists = historyArtists
+            historyArtists = other.historyArtists
+            for artist in currentArtists where !historyArtists.contains(artist) {
+                historyArtists.append(artist)
+            }
+            if historyArtists.count > Self.artistWindow {
+                historyArtists.removeFirst(historyArtists.count - Self.artistWindow)
+            }
         }
         loading = false
         if index >= queue.count {
