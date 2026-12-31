@@ -23,7 +23,7 @@ struct LikesFile: FileDocument {
 enum LikesTransfer {
     static func encode(_ likes: [StoredTrack]) -> Data {
         let tracks = likes.map { item -> [String: Any] in
-            [
+            var entry: [String: Any] = [
                 "id": String(item.id),
                 "title": item.title,
                 "artist": item.artist,
@@ -32,7 +32,14 @@ enum LikesTransfer {
                 "artwork": item.artwork ?? "",
                 "genre": item.genre ?? "",
                 "tags": item.tags ?? ""
-            ].compactMapValues { $0 is NSNull ? nil : $0 }
+            ]
+            if let uploaderID = item.uploaderID {
+                entry["uploader_id"] = String(uploaderID)
+            }
+            if let artistKey = item.artistKey, !artistKey.isEmpty {
+                entry["artist_key"] = artistKey
+            }
+            return entry
         }
         let document: [String: Any] = [
             "app": "vlswmplayer",
@@ -57,6 +64,14 @@ enum LikesTransfer {
             } else {
                 return nil
             }
+            let uploaderID: Int?
+            if let number = item["uploader_id"] as? Int {
+                uploaderID = number
+            } else if let text = item["uploader_id"] as? String {
+                uploaderID = Int(text)
+            } else {
+                uploaderID = nil
+            }
             return StoredTrack(
                 id: id,
                 title: item["title"] as? String ?? "untitled",
@@ -65,7 +80,9 @@ enum LikesTransfer {
                 permalink: item["url"] as? String ?? "",
                 artwork: item["artwork"] as? String,
                 genre: item["genre"] as? String,
-                tags: item["tags"] as? String
+                tags: item["tags"] as? String,
+                uploaderID: uploaderID,
+                artistKey: item["artist_key"] as? String
             )
         }
     }

@@ -3,9 +3,16 @@ import Foundation
 import MediaPlayer
 import UIKit
 
-private struct ZenHistoryFile: Codable {
-    var played: [Int]
-    var artists: [String]
+private struct SeedGraph {
+    let seed: Track
+    let related: [Track]
+    let likes: [Track]
+    let tracks: [Track]
+}
+
+private struct FillOutcome {
+    var added = 0
+    var blockedRecent = false
 }
 
 @MainActor
@@ -53,9 +60,9 @@ final class Model: ObservableObject {
     private var zenRefilling = false
     private var zenGeneration = 0
 
-    private static var zenHistoryURL: URL {
+    private static var zenRecentURL: URL {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("zen_history.json")
+        return base.appendingPathComponent("zen_recent.json")
     }
 
     init() {
@@ -109,11 +116,11 @@ final class Model: ObservableObject {
         player.setVolume(Float(volume))
         Self.removeLegacyLocalFiles()
         likes = Self.loadLikes()
-        let history = Self.loadZenHistory()
-        zen.loadHistory(played: history.played, artists: history.artists)
+        let recent = ZenRecentStore.load(from: Self.zenRecentURL)
+        zen.loadRecent(played: recent.tracks, artists: recent.artists)
         setupRemoteCommands()
         setupSessionObservers()
-        Log.write("app start build=1.4.2 likes=\(likes.count)")
+        Log.write("app start build=1.5.0 likes=\(likes.count)")
     }
 
     var visible: [Track] {
@@ -205,7 +212,7 @@ final class Model: ObservableObject {
 
         if source == .zen {
             zen.recordStarted(track)
-            saveZenHistory()
+            saveZenRecent()
         }
 
         current = track
@@ -388,7 +395,7 @@ final class Model: ObservableObject {
         zenWaiting = false
         zenRefilling = false
         var empty = ZenState()
-        empty.loadHistory(played: zen.history, artists: zen.historyArtists)
+        empty.loadRecent(played: zen.recentTracks, artists: zen.recentArtists)
         zen = empty
     }
 
@@ -403,10 +410,7 @@ final class Model: ObservableObject {
 
     func toggleLikeCurrent() {
         guard let track = current else { return }
-        let liked = toggleLike(track)
-        if source == .zen {
-            zen.onLike(track, liked: liked)
-        }
+        toggleLike(track)
     }
 
     @discardableResult
@@ -449,18 +453,9 @@ final class Model: ObservableObject {
 
     func clearCache() {
         cache.clear()
+        ZenCache.shared.clear()
         cached = false
         status = "CACHE CLEARED"
-    }
-
-    func clearZenHistory() {
-        zenGeneration += 1
-        zenWaiting = false
-        zenRefilling = false
-        zen.clearHistory()
-        zen.finishLoading()
-        saveZenHistory()
-        status = "ZEN HISTORY CLEARED"
     }
 
     // MARK: - ZEN
@@ -484,10 +479,10 @@ final class Model: ObservableObject {
         let generation = zenGeneration
         zenWaiting = false
         zenRefilling = false
-        let historyIDs = zen.history
-        let historyArtists = zen.historyArtists
+        let recentTracks = zen.recentTracks
+        let recentArtists = zen.recentArtists
         var fresh = ZenState()
-        fresh.loadHistory(played: historyIDs, artists: historyArtists)
+        fresh.loadRecent(played: recentTracks, artists: recentArtists)
         fresh.beginLoading()
         zen = fresh
         status = "TUNING"
@@ -497,34 +492,38 @@ final class Model: ObservableObject {
             guard let self else { return }
             let hydrated = await self.hydrateLikes(starting)
             guard !Task.isCancelled else { return }
-            self.likes = hydrated
-            Self.saveLikes(hydrated)
+            if hydrated != starting {
+                self.applyHydratedLikes(hydrated)
+            }
+            guard self.zenGeneration == generation else { return }
 
-            let liked = hydrated.map(\.track)
+            let liked = self.likes.map(\.track)
             var state = ZenState()
-            state.loadHistory(played: historyIDs, artists: historyArtists)
+            state.loadRecent(played: recentTracks, artists: recentArtists)
             guard state.begin(likes: liked) else {
                 var empty = ZenState()
-                empty.loadHistory(played: historyIDs, artists: historyArtists)
+                empty.loadRecent(played: recentTracks, artists: recentArtists)
                 self.zen = empty
                 self.status = "LIKE TRACKS FIRST"
                 return
             }
-            state = await self.fillZen(state, likes: liked, rounds: 1)
-            if state.queue.isEmpty {
-                state = await self.fillZen(state, likes: liked, rounds: 2)
-            }
+            let filled = await self.fillZen(state, likes: liked)
             guard !Task.isCancelled, self.zenGeneration == generation else { return }
-            guard let track = state.current else {
+            var finalState = filled.state
+            guard let track = finalState.current else {
                 var empty = ZenState()
-                empty.loadHistory(played: historyIDs, artists: historyArtists)
+                empty.loadRecent(
+                    played: finalState.recentTracks,
+                    artists: finalState.recentArtists
+                )
                 self.zen = empty
+                self.saveZenRecent()
                 self.status = "ZEN: NOTHING FOUND"
                 return
             }
-            state.finishLoading()
-            self.zen = state
-            self.saveZenHistory()
+            finalState.finishLoading()
+            self.zen = finalState
+            self.saveZenRecent()
             self.source = .zen
             self.zenWaiting = false
             self.play(track)
@@ -533,82 +532,185 @@ final class Model: ObservableObject {
     }
 
     private func hydrateLikes(_ items: [StoredTrack]) async -> [StoredTrack] {
-        let ids = items
-            .filter { ($0.genre ?? "").isEmpty && ($0.tags ?? "").isEmpty }
-            .map(\.id)
+        let ids = LikesHydration.idsToFetch(items)
         guard !ids.isEmpty, let full = try? await api.tracks(ids: ids) else {
             return items
         }
-        var byID = Dictionary(uniqueKeysWithValues: full.map { ($0.id, $0) })
-        return items.map { item in
-            guard let track = byID.removeValue(forKey: item.id) else { return item }
-            var copy = item
-            if (copy.genre ?? "").isEmpty { copy.genre = track.genre }
-            if (copy.tags ?? "").isEmpty { copy.tags = track.tags }
-            return copy
+        return LikesHydration.merge(items, full: full)
+    }
+
+    private func applyHydratedLikes(_ hydrated: [StoredTrack]) {
+        let byID = Dictionary(hydrated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var changed = false
+        for index in likes.indices {
+            guard let updated = byID[likes[index].id], updated != likes[index] else { continue }
+            likes[index] = updated
+            changed = true
+        }
+        if changed {
+            Self.saveLikes(likes)
         }
     }
 
-    private func fillZen(_ start: ZenState, likes: [Track], rounds: Int) async -> ZenState {
+    private func fillZen(_ start: ZenState, likes: [Track]) async -> (state: ZenState, forgotten: [Int]) {
         var state = start
-        for attempt in 0..<4 {
-            if attempt > 0 {
-                state.forgetOldestHistory(100)
-            }
-            for _ in 0..<rounds {
-                if state.queue.count >= ZenState.queueTarget { break }
-                guard let genre = state.nextGenre() else { break }
-                let seeds = likes.filter {
-                    Genre.bucket(genre: $0.genre, tags: $0.tags) == genre
-                }
-                let seedIDs = seeds.prefix(2).map(\.id)
-                let genreQuery = genre.query
-                let api = self.api
-                var candidates: [Track] = []
+        guard !likes.isEmpty else { return (state, []) }
+        var filled = await fillGraph(state, likes: likes)
+        state = filled.state
+        var outcome = filled.outcome
+        var forgotten: [Int] = []
 
-                // Related seeds and genre search are independent; run them
-                // together so the first track does not wait for a full chain.
-                await withTaskGroup(of: [Track].self) { group in
-                    for id in seedIDs {
-                        group.addTask {
-                            (try? await api.related(to: id, limit: 20)) ?? []
-                        }
-                    }
-                    if genre != .other {
-                        group.addTask {
-                            (try? await api.search(genreQuery, limit: 20)) ?? []
-                        }
-                    }
-                    for await part in group {
-                        candidates += part
-                    }
+        while state.remaining < ZenState.queueTarget, outcome.blockedRecent {
+            let snapshotTracks = state.recentTracks
+            let snapshotArtists = state.recentArtists
+            var pending: [Int] = []
+            while true {
+                let beforeForget = state.recentTracks
+                let removed = state.forgetOldestRecent(ZenState.forgetStep)
+                if removed == 0 {
+                    state.loadRecent(played: snapshotTracks, artists: snapshotArtists)
+                    return (state, forgotten)
                 }
-                state.enqueue(candidates, target: genre)
-            }
-            if !state.queue.isEmpty {
-                break
-            }
-            if state.history.isEmpty {
-                break
+                pending.append(contentsOf: beforeForget.prefix(removed))
+                let next = await fillGraph(state, likes: likes)
+                state = next.state
+                if next.outcome.added > 0 {
+                    forgotten.append(contentsOf: pending)
+                    outcome = next.outcome
+                    break
+                }
+                if !next.outcome.blockedRecent {
+                    state.loadRecent(played: snapshotTracks, artists: snapshotArtists)
+                    return (state, forgotten)
+                }
             }
         }
-        if state.queue.isEmpty {
-            let ids = likes.prefix(3).map(\.id)
-            let api = self.api
-            var candidates: [Track] = []
-            await withTaskGroup(of: [Track].self) { group in
-                for id in ids {
-                    group.addTask {
-                        (try? await api.related(to: id, limit: 20)) ?? []
+        return (state, forgotten)
+    }
+
+    private func fillGraph(_ start: ZenState, likes: [Track]) async -> (state: ZenState, outcome: FillOutcome) {
+        var state = start
+        var outcome = FillOutcome()
+        var pool = ZenGraphPool()
+        var seedUploaderIDs: Set<Int> = []
+        var seedArtistKeys: Set<String> = []
+
+        let initial = Array(likes.prefix(10))
+        var initialGraphs: [SeedGraph] = []
+        for chunk in Self.chunks(initial, size: 5) {
+            let graphs = await fetchGraphs(chunk)
+            initialGraphs += graphs
+        }
+        for graph in initialGraphs {
+            addSeed(graph.seed, uploaderIDs: &seedUploaderIDs, artistKeys: &seedArtistKeys)
+            pool.add(seedID: graph.seed.id, source: .related, graph.related)
+            pool.add(seedID: graph.seed.id, source: .likes, graph.likes)
+            pool.add(seedID: graph.seed.id, source: .tracks, graph.tracks)
+        }
+        applyCandidates(
+            pool.candidates(uploaderIDs: seedUploaderIDs, artistKeys: seedArtistKeys),
+            to: &state,
+            outcome: &outcome
+        )
+
+        var next = initial.count
+        while state.remaining < ZenState.queueTarget, next < likes.count {
+            let end = min(next + 10, likes.count)
+            let block = Array(likes[next..<end])
+            next = end
+            var graphs: [SeedGraph] = []
+            for chunk in Self.chunks(block, size: 5) {
+                let part = await fetchGraphs(chunk)
+                graphs += part
+            }
+            for graph in graphs {
+                addSeed(graph.seed, uploaderIDs: &seedUploaderIDs, artistKeys: &seedArtistKeys)
+                pool.add(seedID: graph.seed.id, source: .related, graph.related)
+                pool.add(seedID: graph.seed.id, source: .likes, graph.likes)
+                pool.add(seedID: graph.seed.id, source: .tracks, graph.tracks)
+            }
+            applyCandidates(
+                pool.candidates(uploaderIDs: seedUploaderIDs, artistKeys: seedArtistKeys),
+                to: &state,
+                outcome: &outcome
+            )
+        }
+        return (state, outcome)
+    }
+
+    private func applyCandidates(
+        _ candidates: [ZenCandidate],
+        to state: inout ZenState,
+        outcome: inout FillOutcome
+    ) {
+        if state.blockedByRecent(candidates) {
+            outcome.blockedRecent = true
+        }
+        let before = state.queue.count
+        state.enqueue(candidates)
+        outcome.added += state.queue.count - before
+    }
+
+    private func addSeed(
+        _ seed: Track,
+        uploaderIDs: inout Set<Int>,
+        artistKeys: inout Set<String>
+    ) {
+        if let uploader = seed.uploaderID {
+            uploaderIDs.insert(uploader)
+        }
+        let key = ZenState.artistKey(for: seed)
+        if !key.isEmpty {
+            artistKeys.insert(key)
+        }
+    }
+
+    private func fetchGraphs(_ seeds: [Track]) async -> [SeedGraph] {
+        guard !seeds.isEmpty else { return [] }
+        let api = self.api
+        return await withTaskGroup(of: (Int, SeedGraph).self) { group in
+            for (index, seed) in seeds.enumerated() {
+                let uploaderID = seed.uploaderID
+                group.addTask {
+                    async let relatedTask: [Track] =
+                        (try? await api.related(to: seed.id, limit: 20)) ?? []
+                    var likes: [Track] = []
+                    var tracks: [Track] = []
+                    if let uploaderID {
+                        async let likesTask: [Track] =
+                            (try? await api.userLikes(id: uploaderID, limit: 20)) ?? []
+                        async let tracksTask: [Track] =
+                            (try? await api.userTracks(id: uploaderID)) ?? []
+                        likes = await likesTask
+                        tracks = await tracksTask
                     }
-                }
-                for await part in group {
-                    candidates += part
+                    let related = await relatedTask
+                    return (index, SeedGraph(
+                        seed: seed,
+                        related: related,
+                        likes: likes,
+                        tracks: tracks
+                    ))
                 }
             }
-            state.enqueue(candidates, target: .other)
+            var results = [SeedGraph?](repeating: nil, count: seeds.count)
+            for await (index, graph) in group {
+                results[index] = graph
+            }
+            return results.compactMap { $0 }
         }
-        return state
+    }
+
+    private static func chunks<T>(_ items: [T], size: Int) -> [[T]] {
+        guard size > 0, !items.isEmpty else { return [] }
+        var result: [[T]] = []
+        var start = 0
+        while start < items.count {
+            let end = min(start + size, items.count)
+            result.append(Array(items[start..<end]))
+            start = end
+        }
+        return result
     }
 
     private func advanceZen(skipped: Bool) {
@@ -635,15 +737,23 @@ final class Model: ObservableObject {
         zenRefilling = true
         let generation = zenGeneration
         let snapshot = zen
-        let tracks = likes.map(\.track)
+        let starting = likes
         zenTask = Task { [weak self] in
             guard let self else { return }
-            var updated = await self.fillZen(snapshot, likes: tracks, rounds: 2)
+            let hydrated = await self.hydrateLikes(starting)
+            guard !Task.isCancelled else { return }
+            if hydrated != starting {
+                self.applyHydratedLikes(hydrated)
+            }
+            guard self.zenGeneration == generation else { return }
+            let tracks = self.likes.map(\.track)
+            let filled = await self.fillZen(snapshot, likes: tracks)
+            var updated = filled.state
             updated.finishLoading()
             guard !Task.isCancelled, self.zenGeneration == generation else { return }
             self.zenRefilling = false
-            self.zen.mergeQueue(updated)
-            self.saveZenHistory()
+            self.zen.mergeQueue(updated, forgotten: filled.forgotten)
+            self.saveZenRecent()
             if self.zenWaiting {
                 if let track = self.zen.next() {
                     self.zenWaiting = false
@@ -653,36 +763,26 @@ final class Model: ObservableObject {
                 } else {
                     self.zenWaiting = false
                     var empty = ZenState()
-                    empty.loadHistory(
-                        played: self.zen.history,
-                        artists: self.zen.historyArtists
+                    empty.loadRecent(
+                        played: self.zen.recentTracks,
+                        artists: self.zen.recentArtists
                     )
                     self.zen = empty
+                    self.saveZenRecent()
                     self.status = "ZEN: NOTHING FOUND"
                 }
             }
         }
     }
 
-    private static func loadZenHistory() -> ZenHistoryFile {
-        guard let data = try? Data(contentsOf: zenHistoryURL),
-              let decoded = try? JSONDecoder().decode(ZenHistoryFile.self, from: data) else {
-            return ZenHistoryFile(played: [], artists: [])
-        }
-        return decoded
-    }
-
-    private func saveZenHistory() {
-        let file = ZenHistoryFile(played: zen.history, artists: zen.historyArtists)
-        guard let data = try? JSONEncoder().encode(file) else { return }
-        try? data.write(to: Self.zenHistoryURL, options: .atomic)
+    private func saveZenRecent() {
+        let file = ZenRecentFile(tracks: zen.recentTracks, artists: zen.recentArtists)
+        ZenRecentStore.save(file, to: Self.zenRecentURL)
     }
 
     private static func removeLegacyLocalFiles() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        for name in ["uploaded", "uploaded.json", "artwork"] {
-            try? FileManager.default.removeItem(at: docs.appendingPathComponent(name))
-        }
+        ZenRecentStore.removeLegacy(in: docs)
     }
 
     // MARK: - system integration

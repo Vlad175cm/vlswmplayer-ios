@@ -18,6 +18,7 @@ struct Track: Identifiable, Equatable {
     var tags: String
     var media: [Transcoding]
     var authorization: String
+    var uploaderID: Int? = nil
 }
 
 struct StoredTrack: Codable, Equatable {
@@ -29,20 +30,24 @@ struct StoredTrack: Codable, Equatable {
     var artwork: String?
     var genre: String?
     var tags: String?
+    var uploaderID: Int?
+    var artistKey: String?
 
     var track: Track {
-        Track(
+        let key = artistKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Track(
             id: id,
             title: title,
             artist: artist,
-            artistKey: artist,
+            artistKey: key.isEmpty ? artist : key,
             duration: duration,
             permalink: permalink,
             artwork: artwork,
             genre: genre ?? "",
             tags: tags ?? "",
             media: [],
-            authorization: ""
+            authorization: "",
+            uploaderID: uploaderID
         )
     }
 
@@ -54,7 +59,9 @@ struct StoredTrack: Codable, Equatable {
         permalink: String,
         artwork: String?,
         genre: String? = nil,
-        tags: String? = nil
+        tags: String? = nil,
+        uploaderID: Int? = nil,
+        artistKey: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -64,6 +71,8 @@ struct StoredTrack: Codable, Equatable {
         self.artwork = artwork
         self.genre = genre
         self.tags = tags
+        self.uploaderID = uploaderID
+        self.artistKey = artistKey
     }
 
     init(_ track: Track) {
@@ -75,14 +84,42 @@ struct StoredTrack: Codable, Equatable {
         artwork = track.artwork
         genre = track.genre
         tags = track.tags
+        uploaderID = track.uploaderID
+        artistKey = track.artistKey
     }
 }
 
-private struct APIUser: Decodable {
+enum LikesHydration {
+    static func idsToFetch(_ items: [StoredTrack]) -> [Int] {
+        items.filter { needsFetch($0) }.map(\.id)
+    }
+
+    static func merge(_ items: [StoredTrack], full: [Track]) -> [StoredTrack] {
+        let byID = Dictionary(full.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return items.map { item in
+            guard needsFetch(item), let track = byID[item.id] else { return item }
+            var copy = item
+            if copy.uploaderID == nil { copy.uploaderID = track.uploaderID }
+            if isBlank(copy.artistKey) { copy.artistKey = track.artistKey }
+            return copy
+        }
+    }
+
+    private static func needsFetch(_ item: StoredTrack) -> Bool {
+        item.uploaderID == nil || isBlank(item.artistKey)
+    }
+
+    private static func isBlank(_ value: String?) -> Bool {
+        (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+struct APIUser: Decodable {
+    let id: Int?
     let username: String?
 }
 
-private struct APIMedia: Decodable {
+struct APIMedia: Decodable {
     struct Item: Decodable {
         struct Format: Decodable {
             let proto: String?
@@ -95,7 +132,7 @@ private struct APIMedia: Decodable {
     let transcodings: [Item]?
 }
 
-private struct APITrack: Decodable {
+struct APITrack: Decodable {
     let id: Int?
     let title: String?
     let duration: Double?
@@ -109,12 +146,22 @@ private struct APITrack: Decodable {
     let publisher_metadata: APIPublisher?
 }
 
-private struct APIPublisher: Decodable {
+struct APIPublisher: Decodable {
     let artist: String?
 }
 
 private struct SearchResponse: Decodable {
     let collection: [APITrack]?
+    let next_href: String?
+}
+
+private struct APIUserLike: Decodable {
+    let kind: String?
+    let track: APITrack?
+}
+
+private struct LikesResponse: Decodable {
+    let collection: [APIUserLike]?
 }
 
 final class SoundCloudAPI {
@@ -130,6 +177,9 @@ final class SoundCloudAPI {
         }
         return fallbackClientID
     }
+
+    private let tracksLock = NSLock()
+    private var tracksTasks: [Int: Task<[Track], Error>] = [:]
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
@@ -224,24 +274,202 @@ final class SoundCloudAPI {
     }
 
     func related(to id: Int, limit: Int = 20) async throws -> [Track] {
+        let data = try await ZenCache.shared.data(source: .related, id: id) {
+            try await self.relatedData(to: id, limit: limit)
+        }
+        return try decodeTracks(data)
+    }
+
+    private func relatedData(to id: Int, limit: Int) async throws -> Data {
         do {
-            return try await related(to: id, limit: limit, clientID: clientID)
+            return try await relatedData(to: id, limit: limit, clientID: clientID)
         } catch {
             if Task.isCancelled { throw error }
-            if let fresh = try? await refreshClientID() {
-                return try await related(to: id, limit: limit, clientID: fresh)
-            }
-            throw error
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await relatedData(to: id, limit: limit, clientID: fresh)
         }
     }
 
-    private func related(to id: Int, limit: Int, clientID: String) async throws -> [Track] {
+    private func relatedData(to id: Int, limit: Int, clientID: String) async throws -> Data {
         var comps = URLComponents(string: "https://api-v2.soundcloud.com/tracks/\(id)/related")!
         comps.queryItems = [
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "limit", value: String(limit))
         ]
-        let data = try await request(comps.url!)
+        return try await request(comps.url!)
+    }
+
+    func userLikes(id: Int, limit: Int = 20) async throws -> [Track] {
+        let data = try await ZenCache.shared.data(source: .likes, id: id) {
+            try await self.userLikesData(id: id, limit: limit)
+        }
+        let decoded = try JSONDecoder().decode(LikesResponse.self, from: data)
+        return (decoded.collection ?? []).compactMap { entry -> Track? in
+            if let kind = entry.kind, kind != "like" { return nil }
+            guard let track = entry.track else { return nil }
+            return map(track)
+        }
+    }
+
+    private func userLikesData(id: Int, limit: Int) async throws -> Data {
+        do {
+            return try await userLikesData(id: id, limit: limit, clientID: clientID)
+        } catch {
+            if Task.isCancelled { throw error }
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await userLikesData(id: id, limit: limit, clientID: fresh)
+        }
+    }
+
+    private func userLikesData(id: Int, limit: Int, clientID: String) async throws -> Data {
+        var comps = URLComponents(string: "https://api-v2.soundcloud.com/users/\(id)/likes")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        return try await request(comps.url!)
+    }
+
+    static let maxUserTrackPages = 20
+
+    /// Fetches up to `maxPages` pages of raw track payloads, following
+    /// `next_href` and keeping already fetched pages when a later page fails.
+    static func collectTrackPages(
+        maxPages: Int = SoundCloudAPI.maxUserTrackPages,
+        fetch: (_ page: Int, _ link: String?) async throws -> Data
+    ) async throws -> [APITrack] {
+        var out: [APITrack] = []
+        var seenIDs: Set<Int> = []
+        var visitedLinks: Set<String> = []
+        var link: String?
+        var page = 0
+        while page < maxPages {
+            let data: Data
+            do {
+                data = try await fetch(page, link)
+            } catch {
+                if page == 0 { throw error }
+                break
+            }
+            let decoded: SearchResponse
+            do {
+                decoded = try JSONDecoder().decode(SearchResponse.self, from: data)
+            } catch {
+                if page == 0 { throw error }
+                break
+            }
+            let items = decoded.collection ?? []
+            if items.isEmpty { break }
+            for item in items {
+                guard let id = item.id else { continue }
+                if seenIDs.insert(id).inserted {
+                    out.append(item)
+                }
+            }
+            guard let next = decoded.next_href,
+                  !next.isEmpty,
+                  visitedLinks.insert(next).inserted else { break }
+            link = next
+            page += 1
+        }
+        return out
+    }
+
+    /// Fetches every page of an uploader's tracks, caching each raw page and
+    /// coalescing concurrent requests for the same uploader.
+    func userTracks(id: Int, limit: Int = 200) async throws -> [Track] {
+        let task = inFlightTracksTask(id: id, limit: limit)
+        return try await task.value
+    }
+
+    private func inFlightTracksTask(id: Int, limit: Int) -> Task<[Track], Error> {
+        tracksLock.lock()
+        if let existing = tracksTasks[id] {
+            tracksLock.unlock()
+            return existing
+        }
+        let task: Task<[Track], Error> = Task { [weak self] in
+            guard let self else { throw APIError.unavailable }
+            return try await self.fetchUserTracks(id: id, limit: limit)
+        }
+        tracksTasks[id] = task
+        tracksLock.unlock()
+        Task { [weak self] in
+            _ = try? await task.value
+            self?.clearInFlightTracks(id: id)
+        }
+        return task
+    }
+
+    private func clearInFlightTracks(id: Int) {
+        tracksLock.lock()
+        tracksTasks[id] = nil
+        tracksLock.unlock()
+    }
+
+    private func fetchUserTracks(id: Int, limit: Int) async throws -> [Track] {
+        let items = try await Self.collectTrackPages { page, link in
+            try await ZenCache.shared.data(source: .tracks, id: id, page: page) {
+                if let link {
+                    return try await self.userTracksPageData(link)
+                }
+                return try await self.userTracksData(id: id, limit: limit)
+            }
+        }
+        return items.compactMap { map($0) }
+    }
+
+    private func userTracksData(id: Int, limit: Int) async throws -> Data {
+        do {
+            return try await userTracksData(id: id, limit: limit, clientID: clientID)
+        } catch {
+            if Task.isCancelled { throw error }
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await userTracksData(id: id, limit: limit, clientID: fresh)
+        }
+    }
+
+    private func userTracksData(id: Int, limit: Int, clientID: String) async throws -> Data {
+        var comps = URLComponents(string: "https://api-v2.soundcloud.com/users/\(id)/tracks")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        return try await request(comps.url!)
+    }
+
+    private func userTracksPageData(_ link: String) async throws -> Data {
+        do {
+            return try await userTracksPageData(link, clientID: clientID)
+        } catch {
+            if Task.isCancelled { throw error }
+            guard let apiError = error as? APIError,
+                  case .http(let code) = apiError,
+                  code == 401 || code == 403 else { throw error }
+            guard let fresh = try? await refreshClientID() else { throw error }
+            return try await userTracksPageData(link, clientID: fresh)
+        }
+    }
+
+    private func userTracksPageData(_ link: String, clientID: String) async throws -> Data {
+        guard var comps = URLComponents(string: link) else { throw APIError.unavailable }
+        var items = (comps.queryItems ?? []).filter { $0.name != "client_id" }
+        items.append(URLQueryItem(name: "client_id", value: clientID))
+        comps.queryItems = items
+        guard let url = comps.url else { throw APIError.unavailable }
+        return try await request(url)
+    }
+
+    private func decodeTracks(_ data: Data) throws -> [Track] {
         let decoded = try JSONDecoder().decode(SearchResponse.self, from: data)
         return (decoded.collection ?? []).compactMap { map($0) }
     }
@@ -270,7 +498,8 @@ final class SoundCloudAPI {
             genre: item.genre ?? "",
             tags: item.tag_list ?? "",
             media: media,
-            authorization: item.track_authorization ?? ""
+            authorization: item.track_authorization ?? "",
+            uploaderID: item.user?.id
         )
     }
 
